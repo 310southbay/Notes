@@ -1,0 +1,159 @@
+#include <WiFi.h>
+#include <AsyncTCP.h>
+#include <ESPAsyncWebServer.h>
+#include <DNSServer.h>
+#include <map>
+
+const char* ssid = "LocalChat";
+
+AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
+DNSServer dnsServer;
+
+// clientID → username
+std::map<uint32_t, String> users;
+
+// ===== HTML =====
+
+const char loginPage[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+</head>
+<body>
+<h2>Join Chat</h2>
+<form action="/chat" method="GET">
+<input name="username" placeholder="Enter name" required>
+<button type="submit">Join</button>
+</form>
+</body>
+</html>
+)rawliteral";
+
+const char chatPage[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+</head>
+<body>
+
+<h3>Local Chat</h3>
+<div id="chat"></div>
+
+<input id="msg" placeholder="message">
+<button onclick="send()">Send</button>
+
+<script>
+let params = new URLSearchParams(window.location.search);
+let username = params.get("username");
+
+let ws = new WebSocket("ws://" + location.host + "/ws");
+
+ws.onopen = () => {
+  ws.send("__JOIN__:" + username);
+};
+
+ws.onmessage = (e) => {
+  let chat = document.getElementById("chat");
+  chat.innerHTML += "<br>" + e.data;
+};
+
+function send(){
+  let m = document.getElementById("msg");
+  if(m.value.trim() !== ""){
+    ws.send(m.value);
+    m.value = "";
+  }
+}
+</script>
+
+</body>
+</html>
+)rawliteral";
+
+// ===== WEBSOCKET =====
+
+void onWsEvent(AsyncWebSocket * server,
+               AsyncWebSocketClient * client,
+               AwsEventType type,
+               void * arg,
+               uint8_t *data,
+               size_t len) {
+
+  if (type == WS_EVT_CONNECT) {
+    Serial.printf("Client %u connected\n", client->id());
+  }
+
+  else if (type == WS_EVT_DISCONNECT) {
+    if (users.count(client->id())) {
+      String name = users[client->id()];
+      users.erase(client->id());
+
+      ws.textAll(name + " left the chat");
+    }
+  }
+
+  else if (type == WS_EVT_DATA) {
+    String msg = "";
+    for (size_t i = 0; i < len; i++) {
+      msg += (char)data[i];
+    }
+
+    // Handle join message
+    if (msg.startsWith("__JOIN__:")) {
+      String name = msg.substring(9);
+      users[client->id()] = name;
+
+      ws.textAll(name + " joined the chat");
+      return;
+    }
+
+    // Normal chat message
+    if (users.count(client->id())) {
+      String name = users[client->id()];
+      ws.textAll(name + ": " + msg);
+    }
+  }
+}
+
+// ===== SETUP =====
+
+void setup() {
+  Serial.begin(115200);
+
+  WiFi.softAP(ssid);
+
+  dnsServer.start(53, "*", WiFi.softAPIP());
+
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
+
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send_P(200, "text/html", loginPage);
+  });
+
+  server.on("/chat", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send_P(200, "text/html", chatPage);
+  });
+
+  // Captive portal triggers
+  server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->redirect("/");
+  });
+
+  server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->redirect("/");
+  });
+
+  server.onNotFound([](AsyncWebServerRequest *request){
+    request->redirect("/");
+  });
+
+  server.begin();
+}
+
+void loop() {
+  dnsServer.processNextRequest();
+}
